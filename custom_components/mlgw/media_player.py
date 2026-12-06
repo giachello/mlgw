@@ -31,6 +31,7 @@ Gateway (Pict and Snd status)
 
 import asyncio
 import logging
+import time
 
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
@@ -56,6 +57,9 @@ from .const import (
     reverse_ml_selectedsourcedict,
 )
 from .gateway import MasterLinkGateway
+
+# Pause between the Beo4 commands of a source that is selected by a sequence of them.
+SELECT_SEQUENCE_DELAY = 0.3
 
 SUPPORT_BEO = (
     MediaPlayerEntityFeature.TURN_ON
@@ -702,6 +706,15 @@ class BeoSpeaker(MediaPlayerEntity):
                     self._gateway.mlgw_send_beo4_select_source(
                         self._mln, dest, cmd, sec, link
                     )
+                    # The gateway can publish a source that takes more than one command,
+                    # e.g. the N.MUSIC key followed by a digit. Send the rest as well.
+                    for _next in source_info["selectCmds"][1:]:
+                        if _next.get("format", "F0") != "F0" or _next.get("cmd") is None:
+                            continue
+                        time.sleep(SELECT_SEQUENCE_DELAY)
+                        self._gateway.mlgw_send_beo4_cmd(
+                            self._mln, dest, _next["cmd"], sec, link
+                        )
             elif source_info["format"] == "F20":  # Network Link / BeoOne sources
                 unit = source_info["selectCmds"][0]["unit"]
                 cmd = source_info["selectCmds"][0]["cmd"]
