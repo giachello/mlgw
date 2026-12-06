@@ -22,7 +22,6 @@ from homeassistant.helpers import (
     device_registry as dr,
     discovery,
 )
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.typing import ServiceDataType
 
 from .const import (
@@ -309,7 +308,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     hass.data[DOMAIN][entry.entry_id]["serial"] = entry.unique_id
     _LOGGER.debug("Serial: %s", entry.unique_id)
 
-    device_info = DeviceInfo(
+    device_registry = dr.async_get(hass)
+    device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.unique_id)},
         manufacturer="Bang & Olufsen",
         name=mlgw_configurationdata["project"],
@@ -317,8 +318,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         hw_version=mlgw_configurationdata["version"],
         configuration_url=f"http://{host}",
     )
-    device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(config_entry_id=entry.entry_id, **device_info)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
