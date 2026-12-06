@@ -45,6 +45,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from .const import (
     BEO4_CMDS,
+    beo4_commanddict,
     DOMAIN,
     ML_ID_TIMEOUT,
     MLGW_EVENT_ML_TELEGRAM,
@@ -198,6 +199,30 @@ async def async_create_devices(
 # #########################################################################################
 
 
+def with_status_id(source_info):
+    """Return a source with its statusID filled in if the gateway left it out.
+
+    The gateway can publish a source with "statusID": 0 although the source has an ID on
+    the bus (seen: N.MUSIC on firmware 2.24b). What the products report on the bus is then
+    never matched to it. If the source is selected by a single Beo4 source key, the bus ID
+    follows from that key (N.MUSIC, key 0x94, is bus source 0x7A).
+
+    Sources that take a sequence of commands are left alone: they share the key, and
+    therefore the bus ID, of another source.
+    """
+    if (
+        source_info.get("statusID")
+        or source_info.get("format") != "F0"
+        or len(source_info.get("selectCmds") or []) > 1
+    ):
+        return source_info
+    _key = beo4_commanddict.get(source_info.get("selectID"))
+    _statusID = reverse_ml_selectedsourcedict.get(_key.upper()) if _key else None
+    if not _statusID:
+        return source_info
+    return {**source_info, "statusID": _statusID}
+
+
 def statusID_to_selectID(statusId):
     """Convert statusID into selectID (e.g., Radio 0x6f ==> 0x81)."""
     return BEO4_CMDS.get(ml_selectedsourcedict.get(statusId).upper())
@@ -240,7 +265,7 @@ class BeoSpeaker(MediaPlayerEntity):
         self._source = self._gateway.default_source
         self._stop_listening = None
         self._source_names = source_names
-        self._sources = sources
+        self._sources = [with_status_id(_s) for _s in sources]
         self._serial = serial
         self._unique_id = f"{self._serial}-media_player-{self._mln}"
 
@@ -456,7 +481,9 @@ class BeoSpeaker(MediaPlayerEntity):
                     self._media_title = None
             elif ml_selectedsourcedict[_statusID] in ["DVD", "DVD2", "CD", "N.MUSIC"]:
                 self._media_track = channel_track
-                self._media_title = f"Track {self._media_track}"
+                # N.MUSIC reports track 0; its title arrives as extended source information
+                if channel_track > 0:
+                    self._media_title = f"Track {self._media_track}"
 
             self.schedule_update_ha_state()
 
