@@ -279,7 +279,7 @@ class BeoSpeaker(MediaPlayerEntity):
         # set up a listener for "RELEASE", "STATUS_INFO" and "GOTO_SOURCE" commands associated with this speaker to
         # adjust the state. "All Standby" command is managed directly in the MLGW listener in MasterlinkGateway
 
-        def _beospeaker_message_listener(_event: Event):
+        def _handle_ml_telegram(_event: Event):
             if self._ml is not None:
                 # The message comes from me --------------------------------------------------
                 if _event.data["from_device"] == self._ml:
@@ -430,6 +430,16 @@ class BeoSpeaker(MediaPlayerEntity):
                                 elif _event.data["payload"]["command"] == "Stop":
                                     self._playing = False
 
+        def _beospeaker_message_listener(_event: Event):
+            # The handler changes the entity's state fields directly. Home Assistant only
+            # reads them when told to, so tell it whenever a telegram changed something.
+            _before = self._state_snapshot()
+            try:
+                _handle_ml_telegram(_event)
+            finally:
+                if self._state_snapshot() != _before:
+                    self._write_state()
+
         if self._gateway._use_mllog:
             self._stop_listening = gateway._hass.bus.async_listen(
                 MLGW_EVENT_ML_TELEGRAM, _beospeaker_message_listener
@@ -438,6 +448,31 @@ class BeoSpeaker(MediaPlayerEntity):
     def __del__(self):
         if self._gateway._connectedML:
             self._stop_listening()
+
+    def _state_snapshot(self):
+        """Everything Home Assistant shows for this entity, to detect a change."""
+        return (
+            self._pwon,
+            self._playing,
+            self._source,
+            self._media_content_type,
+            self._media_track,
+            self._media_title,
+            self._media_artist,
+            self._media_album_name,
+            self._media_album_artist,
+            self._media_channel,
+            self._media_image_url,
+        )
+
+    def _write_state(self):
+        """Push the current state to Home Assistant.
+
+        Called from the ML listener (an executor thread) and from the gateway thread, so it
+        schedules the write. Before the entity is added there is nowhere to write to.
+        """
+        if self.hass is not None:
+            self.schedule_update_ha_state()
 
     def clear_media_info(self):
         """Clear out the information about the current track/channel."""
@@ -489,7 +524,7 @@ class BeoSpeaker(MediaPlayerEntity):
                 if channel_track > 0:
                     self._media_title = f"Track {self._media_track}"
 
-            self.schedule_update_ha_state()
+            self._write_state()
 
     def ch_number_to_name_and_icon(self, source, channel_track):
         """look up the caption corresponding to the command number of the favorites list."""
@@ -655,6 +690,7 @@ class BeoSpeaker(MediaPlayerEntity):
             self._pwon = False
             self._playing = False
             self.clear_media_info()
+        self._write_state()
 
     def set_source(self, source):
         """To be called by the gateway to set the source (the source is a statusID e.g., radio=0x6f)."""
@@ -664,7 +700,7 @@ class BeoSpeaker(MediaPlayerEntity):
                 source
             ):
                 self._source = _x["name"]
-                self.schedule_update_ha_state()
+                self._write_state()
                 return
 
         _LOGGER.debug(
