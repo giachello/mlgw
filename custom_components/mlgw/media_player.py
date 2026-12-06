@@ -199,8 +199,14 @@ async def async_create_devices(
 
 
 def statusID_to_selectID(statusId):
-    """Convert statusID into selectID (e.g., Radio 0x6f ==> 0x81)."""
-    return BEO4_CMDS.get(ml_selectedsourcedict.get(statusId).upper())
+    """Convert statusID into selectID (e.g., Radio 0x6f ==> 0x81).
+
+    Returns None for a source ID that is not in ml_selectedsourcedict.
+    """
+    source = ml_selectedsourcedict.get(statusId)
+    if source is None:
+        return None
+    return BEO4_CMDS.get(source.upper())
 
 
 # #########################################################################################
@@ -628,9 +634,10 @@ class BeoSpeaker(MediaPlayerEntity):
     def set_source(self, source):
         """To be called by the gateway to set the source (the source is a statusID e.g., radio=0x6f)."""
         # find the source based on the source ID
+        _selectID = statusID_to_selectID(source)
         for _x in self._sources:
-            if _x["statusID"] == source or _x["selectID"] == statusID_to_selectID(
-                source
+            if _x["statusID"] == source or (
+                _selectID is not None and _x["selectID"] == _selectID
             ):
                 self._source = _x["name"]
                 self.schedule_update_ha_state()
