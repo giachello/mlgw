@@ -40,7 +40,7 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_PAUSED, STATE_PLAYING
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 
@@ -48,7 +48,7 @@ from .const import (
     BEO4_CMDS,
     beo4_commanddict,
     DOMAIN,
-    ML_ID_TIMEOUT,
+    ML_ID_DEVICE_TIMEOUT,
     MLGW_EVENT_ML_TELEGRAM,
     MLGW_GATEWAY,
     MLGW_GATEWAY_CONFIGURATION_DATA,
@@ -121,36 +121,25 @@ async def async_create_devices(
     """Read the configuration data from the gateway, and create the devices."""
     mp_devices = []
 
-    device_sequence = []
+    # ML devices whose ML address we want to learn (NL devices are skipped)
+    ml_devices = []
 
-    ml_listener_iteration: int = 0
-    ml_devices_scanned: int = 0
-    stop_listening: CALLBACK_TYPE = None
+    # ML addresses from the Light Timeout telegrams the MLGW sends on the bus,
+    # in the order they arrived.
+    answers: asyncio.Queue[str] = asyncio.Queue()
 
+    @callback
     def _message_listener(_event: Event):
-        nonlocal ml_listener_iteration
+        # A @callback runs in the event loop: telegrams are handled one at a time
+        # and in the order they arrived.
         if (
             _event.data["from_device"] == "MLGW"
             and _event.data["payload_type"] == "MLGW_REMOTE_BEO4"
             and _event.data["payload"]["command"] == "Light Timeout"
         ):
-            _LOGGER.info(
-                "ML LOG returned ML id %s for MLN %s",
-                _event.data["to_device"],
-                str(gateway.devices[device_sequence[ml_listener_iteration]].mln),
-            )
-            gateway.devices[device_sequence[ml_listener_iteration]].set_ml(
-                _event.data["to_device"]
-            )
-            ml_listener_iteration = ml_listener_iteration + 1
+            answers.put_nowait(_event.data["to_device"])
 
     if gateway.connectedMLGW:
-        # listen to ML messages to track down the actual ML id of the device
-        if gateway.use_mllog:
-            stop_listening = gateway._hass.bus.async_listen(
-                MLGW_EVENT_ML_TELEGRAM, _message_listener
-            )
-
         for zone in mlgw_configurationdata["zones"]:
             for product in zone["products"]:
                 device_source_names = [source["name"] for source in product["sources"]]
@@ -165,36 +154,75 @@ async def async_create_devices(
                     serial=serial,
                 )
                 mp_devices.append(beospeaker)
-                # Send a dummy command to the device. If the ML_LOG system is operating, then the MLGW will send a ML telegram
-                # to the actual device, and that will include the ML device address
-                # which is different from the MLN used by MLGW Prototcol. This allows us to reconnect the ML
-                # traffic to a device in Home Assistant. It does not work for NL devices so don't send it if
-                # there is a Serial Number attached to the device.
-                if gateway.connectedML and product.get("sn") is None:
-                    device_sequence.append(len(mp_devices) - 1)  # skip NL devices
-                    gateway.mlgw_send_beo4_cmd(
-                        beospeaker.mln,
-                        reverse_ml_destselectordict.get("AUDIO SOURCE"),
-                        BEO4_CMDS.get("LIGHT TIMEOUT"),
-                    )
-                    ml_devices_scanned = ml_devices_scanned + 1
+                # NL devices (with a serial number) don't answer on the ML bus.
+                if product.get("sn") is None:
+                    ml_devices.append(beospeaker)
 
         async_add_entities(mp_devices)
         gateway.set_devices(
             mp_devices
         )  # tell the gateway the list of devices connected to it.
 
-        # wait for 10 seconds or until all the devices have reported back their ML address
-        if gateway.connectedML:
-            waiting_for = 0.0
-            while (
-                ml_listener_iteration < ml_devices_scanned
-                and waiting_for < ML_ID_TIMEOUT
-            ):
-                await asyncio.sleep(0.1)
-                waiting_for = waiting_for + 0.1
-            stop_listening()  # clean up the listener for the device codes.
-            _LOGGER.info("Got back the ML IDs")
+        # Learn the ML address of each device. Send a dummy command to the device:
+        # if the ML_LOG system is operating, the MLGW sends an ML telegram to the
+        # actual device, and that includes the ML device address, which is
+        # different from the MLN used by the MLGW protocol. This allows us to
+        # reconnect the ML traffic to a device in Home Assistant.
+        # The telegram doesn't carry the MLN, so the answer can only be matched to
+        # the command that caused it: send one command at a time and wait for its
+        # answer before sending the next.
+        if gateway.connectedML and gateway.use_mllog and ml_devices:
+            stop_listening = gateway._hass.bus.async_listen(
+                MLGW_EVENT_ML_TELEGRAM, _message_listener
+            )
+            loop = gateway._hass.loop
+            learned = set()
+            try:
+                for beospeaker in ml_devices:
+                    # whatever arrived before this command belongs to earlier ones
+                    while not answers.empty():
+                        answers.get_nowait()
+                    gateway.mlgw_send_beo4_cmd(
+                        beospeaker.mln,
+                        reverse_ml_destselectordict.get("AUDIO SOURCE"),
+                        BEO4_CMDS.get("LIGHT TIMEOUT"),
+                    )
+                    deadline = loop.time() + ML_ID_DEVICE_TIMEOUT
+                    ml = None
+                    while ml is None:
+                        try:
+                            answer = await asyncio.wait_for(
+                                answers.get(), max(deadline - loop.time(), 0)
+                            )
+                        except asyncio.TimeoutError:
+                            _LOGGER.warning(
+                                "No ML id returned for MLN %s (%s)",
+                                beospeaker.mln,
+                                beospeaker.name,
+                            )
+                            break
+                        if answer in learned:
+                            # a duplicate or late answer for an earlier device:
+                            # skip it and keep waiting for this device's answer
+                            _LOGGER.debug(
+                                "Ignored ML id %s while waiting for MLN %s: already taken",
+                                answer,
+                                beospeaker.mln,
+                            )
+                            continue
+                        ml = answer
+                    if ml is None:
+                        continue
+                    learned.add(ml)
+                    _LOGGER.info(
+                        "ML LOG returned ML id %s for MLN %s", ml, beospeaker.mln
+                    )
+                    beospeaker.set_ml(ml)
+            finally:
+                stop_listening()  # clean up the listener for the device codes.
+            _LOGGER.info(
+                "Got back %d of %d ML IDs", len(learned), len(ml_devices)
+            )
 
     else:
         _LOGGER.error("MLGW Not connected while trying to add media_player devices")
