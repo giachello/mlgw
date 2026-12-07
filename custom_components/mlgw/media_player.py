@@ -9,7 +9,7 @@ TRACK INFO
 Media player entity Select Source
 
 Gateway changes media player source
-in _mlgw_thread (source status, if the source is not in standby and position>0)
+in _handle_telegram (source status, if the source is not in standby and position>0)
 
 Gateway keeps track of last selected source
 in _ml_thread (GOTO SOURCE)
@@ -474,8 +474,8 @@ class BeoSpeaker(MediaPlayerEntity):
     def _write_state(self):
         """Push the current state to Home Assistant.
 
-        Called from the ML listener (an executor thread) and from the gateway thread, so it
-        schedules the write. Before the entity is added there is nowhere to write to.
+        Called from the ML listener (an executor thread) and from the gateway's telegram
+        handler (on the event loop), so it schedules the write. Before the entity is added there is nowhere to write to.
         """
         if self.hass is not None:
             self.schedule_update_ha_state()
