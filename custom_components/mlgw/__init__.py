@@ -315,7 +315,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         manufacturer="Bang & Olufsen",
         name=mlgw_configurationdata["project"],
         model="MasterLink Gateway",
-        hw_version=mlgw_configurationdata["version"],
+        hw_version=str(mlgw_configurationdata["version"]),
         configuration_url=f"http://{host}",
     )
 
