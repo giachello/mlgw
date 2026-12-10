@@ -16,6 +16,8 @@ from .const import (
     MLGW_EVENT_ML_TELEGRAM,
     MLGW_EVENT_MLGW_TELEGRAM,
     MLGW_PL,
+    RETRY_DELAY_MAX,
+    RETRY_DELAY_MIN,
     beo4_commanddict,
     ml_command_type_dict,
     ml_command_type_request_key_subtype_dict,
@@ -202,33 +204,38 @@ class MasterLinkGateway:
 
     # This is the thread function to manage the ML CLI connection
     async def ml_thread(self):
-        """Manage the connection with the MLGW API."""
-        connect_retries = 0
-        max_connect_retries = 10
-        retry_delay = 60
-        while connect_retries < max_connect_retries and not self.stopped.is_set():
+        """Manage the connection with the ML CLI, reconnecting until HA stops."""
+        retry_delay = RETRY_DELAY_MIN
+        while not self.stopped.is_set():
             try:
                 # if not connected, then connect
                 if not self._connectedML:
                     await self.async_ml_connect()
-            except (ConnectionError, OSError):
-                # wait for 1 minute, max 10 times
-                await asyncio.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            try:
-                connect_retries = 0  # if connect was successful, reset the attempts
+                    _LOGGER.info("ML CLI connected to %s", self._host)
+                retry_delay = RETRY_DELAY_MIN
                 await self.ml_listen()
                 self.ml_close()
-            except (ConnectionResetError, OSError, EOFError):
+            except (OSError, EOFError) as exc:
+                # OSError covers refused/reset connections and timeouts,
+                # EOFError a connection the gateway closed (e.g. on a restart)
                 self.ml_close()
-                # wait for 1 minute, max 10 times
-                await asyncio.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            except KeyboardInterrupt:
-                break
+                if self.stopped.is_set():
+                    break
+                _LOGGER.warning(
+                    "ML CLI connection to %s lost or failed (%r), retrying in %d s",
+                    self._host,
+                    exc,
+                    retry_delay,
+                )
+                await self._async_wait_unless_stopped(retry_delay)
+                retry_delay = min(retry_delay * 2, RETRY_DELAY_MAX)
         _LOGGER.warning("Shutting down ML CLI thread")
+
+    async def _async_wait_unless_stopped(self, delay):
+        """Sleep for delay seconds, or less if HA stops in the meantime."""
+        end = time.monotonic() + delay
+        while not self.stopped.is_set() and time.monotonic() < end:
+            await asyncio.sleep(min(1, end - time.monotonic()))
 
     async def ml_listen(self):
         """Receive notification about incoming event from the ML connection."""
@@ -243,9 +250,9 @@ class MasterLinkGateway:
                         self._reader.readuntil(b"\n"), _recvtimeout
                     )
                     input_bytes = input_bytes + data.decode("ascii")
-            except asyncio.exceptions.CancelledError as e:
-                _LOGGER.error("Failed with: {%s}", e)
-                continue
+            except asyncio.exceptions.CancelledError:
+                self.ml_close()
+                raise
             except asyncio.exceptions.TimeoutError:
                 continue
             except EOFError:
@@ -349,17 +356,18 @@ class MasterLinkGateway:
 
     def mlgw_close(self):
         """Close connection to mlgw."""
-        if self._connectedMLGW:
-            self._connectedMLGW = False
-            if self._socket is not None:
-                try:
-                    self._socket.shutdown(socket.SHUT_RDWR)
-                    self._socket.close()
-                    self._socket = None
-                except OSError:
-                    _LOGGER.error("Error closing connection to MLGW API")
-                    return
-                _LOGGER.debug("Closed connection to MLGW API")
+        self._connectedMLGW = False
+        if self._socket is not None:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # the gateway closed or reset the connection already
+            try:
+                self._socket.close()
+            except OSError:
+                _LOGGER.error("Error closing connection to MLGW API")
+            self._socket = None
+            _LOGGER.debug("Closed connection to MLGW API")
 
     def mlgw_login(self):
         """Login to the gateway using username and password."""
@@ -456,35 +464,32 @@ class MasterLinkGateway:
             _LOGGER.info("MLGW: Serial number is %s", self._serial)  # info
 
     def mlgw_thread(self):
-        """Manage the connection with the MLGW API."""
-        connect_retries = 0
-        max_connect_retries = 10
-        retry_delay = 60
-        while connect_retries < max_connect_retries and not self.stopped.is_set():
+        """Manage the connection with the MLGW API, reconnecting until HA stops."""
+        retry_delay = RETRY_DELAY_MIN
+        while not self.stopped.is_set():
             try:
                 # if not connected, then connect
                 if not self._connectedMLGW:
                     self.mlgw_connect()
+                    _LOGGER.info("MLGW API connected to %s", self._host)
                 self.mlgw_ping()  # force a ping so that the MLGW will request authentication
-            except OSError:
-                # wait for 1 minute, max 10 times
-                time.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            try:
-                connect_retries = 0  # if connect was successful, reset the attempts
+                retry_delay = RETRY_DELAY_MIN
                 self._mlgw_listen()
                 self.mlgw_close()
-            except (ConnectionResetError, OSError):
+            except OSError as exc:
                 self.mlgw_close()
-                # wait for 1 minute, max 10 times
-                time.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            except KeyboardInterrupt:
-                break
+                if self.stopped.is_set():
+                    break
+                _LOGGER.warning(
+                    "MLGW API connection to %s lost or failed (%r), retrying in %d s",
+                    self._host,
+                    exc,
+                    retry_delay,
+                )
+                self.stopped.wait(retry_delay)  # returns early when HA stops
+                retry_delay = min(retry_delay * 2, RETRY_DELAY_MAX)
 
-        # after 10 attempts, or if HA asked to stop it, stop the thread
+        # HA asked to stop it, stop the thread
         self.mlgw_close()
         _LOGGER.warning("Shutting down MLGW API thread")
 
@@ -514,7 +519,12 @@ class MasterLinkGateway:
                 _LOGGER.warning("MLGW: socket connection reset")
                 raise
 
-            if response is not None and response != b"":
+            if response == b"":
+                # recv() returns nothing once the gateway has closed the
+                # connection (e.g. on a restart): reconnect instead of spinning
+                raise ConnectionResetError("MLGW closed the connection")
+
+            if response is not None:
                 # Decode response. Response[0] is SOH, or 0x01
                 msg_byte = response[1]
                 msg_type = _getpayloadtypestr(msg_byte)
