@@ -9,6 +9,7 @@ import logging
 import re
 import socket
 import xml.etree.ElementTree as ET
+from typing import Any
 
 import requests
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
@@ -30,7 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 _Discovered_MLGW: dict = {}
 
 # Data schema for the configuration flows
-USER_STEP_DATA_SCHEMA = vol.Schema(
+USER_STEP_DATA_SCHEMA: vol.Schema | None = vol.Schema(
     {
         vol.Required(CONF_HOST): str,
         vol.Required(CONF_USERNAME): str,
@@ -39,7 +40,7 @@ USER_STEP_DATA_SCHEMA = vol.Schema(
     }
 )
 
-ZEROCONF_STEP_DATA_SCHEMA = vol.Schema(
+ZEROCONF_STEP_DATA_SCHEMA: vol.Schema | None = vol.Schema(
     {
         vol.Required(CONF_USERNAME): str,
         vol.Required(CONF_PASSWORD): str,
@@ -73,7 +74,8 @@ def host_valid(host):
 # <stream:stream xmlns="jabber:client" version="1.0" xmlns:stream="http://etherx.jabber.org/streams" from="7060.2706081.22996958@products.bang-olufsen.com">
 
 
-async def mlgw_get_xmpp_serial(_host: str) -> str:
+async def mlgw_get_xmpp_serial(_host: str) -> str | None:
+    """Retrieve and cache the MLGW serial number over XMPP."""
     if _host in _Discovered_MLGW:
         _LOGGER.debug("XMPP found cached sn")
         return _Discovered_MLGW[_host]
@@ -84,8 +86,8 @@ async def mlgw_get_xmpp_serial(_host: str) -> str:
     _socket.settimeout(TIMEOUT)
     try:
         _socket.connect((_host, 5222))
-    except Exception as e:
-        _LOGGER.error("Error opening XMPP to MLGW (%s): %s" % (_host, e))
+    except OSError as e:
+        _LOGGER.error("Error opening XMPP to MLGW (%s): %s", _host, e)
         _socket.close()
         return None
     # Request serial number to mlgw
@@ -103,11 +105,11 @@ async def mlgw_get_xmpp_serial(_host: str) -> str:
         _xml = ET.fromstring(_mlgwdata + "</stream:stream>")
         sn = _xml.attrib["from"].split("@")[0].split(".")[2]
         _socket.close()
-    except Exception as e:
-        _LOGGER.error("Error receiving MLGW info from %s: %s" % (_host, e))
+    except (OSError, UnicodeDecodeError, ET.ParseError, KeyError, IndexError) as e:
+        _LOGGER.error("Error receiving MLGW info from %s: %s", _host, e)
         _socket.close()
 
-    _LOGGER.debug("XMPP got MLGW SN: %s" % (sn))
+    _LOGGER.debug("XMPP got MLGW SN: %s", sn)
 
     _Discovered_MLGW[_host] = sn
 
@@ -120,10 +122,9 @@ class CheckPasswordMLGWHub:
     def __init__(self, host) -> None:
         """Initialize."""
         self._host = host
-        self._data = None
 
-    def authenticate(self, user, password) -> bool:
-        """Test if we can authenticate with the host."""
+    def authenticate(self, user, password) -> dict:
+        """Authenticate and return the gateway configuration."""
         # try Digest Auth first (this is needed for the MLGW)
         response = requests.get(
             BASE_URL.format(self._host, MLGW_CONFIG_JSON_PATH),
@@ -143,10 +144,12 @@ class CheckPasswordMLGWHub:
             raise InvalidAuth
 
         if response.status_code != 200:
-            return False
+            raise CannotConnect
 
-        self._data = response.json()
-        return True
+        gateway_data = response.json()
+        if not isinstance(gateway_data, dict):
+            raise CannotConnect
+        return gateway_data
 
 
 async def validate_input(hass: core.HomeAssistant, data):
@@ -154,27 +157,14 @@ async def validate_input(hass: core.HomeAssistant, data):
 
     Data has the keys from STEP_USER_DATA_SCHEMA with values provided by the user.
     """
-    # TODO validate the data can be used to set up a connection.
-
-    # If your PyPI package is not built with async, pass your methods
-    # to the executor:
-    # await hass.async_add_executor_job(
-    #     your_validate_func, data["username"], data["password"]
-    # )
-
     hub = CheckPasswordMLGWHub(data[CONF_HOST])
-
-    #    if not await hub.authenticate(data[CONF_USERNAME],data[CONF_PASSWORD]):
-    #        raise InvalidAuth
-    await hass.async_add_executor_job(
+    gateway_data = await hass.async_add_executor_job(
         hub.authenticate, data[CONF_USERNAME], data[CONF_PASSWORD]
     )
+    if "project" not in gateway_data or "sn" not in gateway_data:
+        raise CannotConnect
 
-    # If you cannot connect throw CannotConnect
-    # If the authentication is wrong throw InvalidAuth
-
-    # Return info that you want to store in the config entry.
-    return {"name": hub._data["project"], "sn": hub._data["sn"]}
+    return {"name": gateway_data["project"], "sn": gateway_data["sn"]}
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -218,7 +208,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(info["sn"])
             self._abort_if_unique_id_configured()
             return self.async_create_entry(
-                title=("MasterLink Gateway '%s' s/n %s" % (info["name"], info["sn"])),
+                title=f"MasterLink Gateway '{info['name']}' s/n {info['sn']}",
                 data=user_input,
             )
 
@@ -231,7 +221,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         _LOGGER.debug("Async_Step_Zeroconf start")
         if discovery_info is None:
             return self.async_abort(reason="cannot_connect")
-        _LOGGER.debug("Async_Step_Zeroconf discovery info %s" % discovery_info)
+        _LOGGER.debug("Async_Step_Zeroconf discovery info %s", discovery_info)
 
         # if it's not a MLGW or BLGW device, then abort
         if not discovery_info.name:
@@ -245,12 +235,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Hostname is format: mlgw.local.
         self.host = discovery_info.hostname.rstrip(".")
-        _LOGGER.debug("Async_Step_Zeroconf Hostname %s" % self.host)
+        _LOGGER.debug("Async_Step_Zeroconf Hostname %s", self.host)
 
         try:
             sn = await mlgw_get_xmpp_serial(self.host)
         except Exception as e:
-            _LOGGER.debug("Exception %s" % str(e))
+            _LOGGER.debug("Exception %s", str(e))
             return self.async_abort(reason="cannot_connect")
         if sn is not None:
             await self.async_set_unique_id(sn)
@@ -259,7 +249,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raise data_entry_flow.AbortFlow("no_serial_number")
 
         _LOGGER.debug(
-            "Async_Step_Zeroconf Awaiting Confirmation %s sn: %s" % (self.host, sn)
+            "Async_Step_Zeroconf Awaiting Confirmation %s sn: %s", self.host, sn
         )
 
         return await self.async_step_zeroconf_confirm()
@@ -267,18 +257,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_zeroconf_confirm(self, user_input=None):
         """Handle a flow initiated by zeroconf."""
 
-        _LOGGER.debug("zeroconf_confirm: %s" % user_input)
+        _LOGGER.debug("zeroconf_confirm: %s", user_input)
 
         if user_input is None:
             return self.async_show_form(
                 step_id="zeroconf_confirm",
                 data_schema=ZEROCONF_STEP_DATA_SCHEMA,
                 description_placeholders={
-                    "name": self.host,
+                    "name": self.host or "",
                 },
             )
 
-        errors = {}
         user_input[CONF_HOST] = self.host
 
         try:
@@ -288,15 +277,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             info = await validate_input(self.hass, user_input)
 
         except Exception as e:
-            _LOGGER.debug("zeroconf_confirm: Exception %s" % str(e))
-            errors["base"] = "cannot_connect"
+            _LOGGER.debug("zeroconf_confirm: Exception %s", e)
+            return self.async_show_form(
+                step_id="zeroconf_confirm",
+                data_schema=ZEROCONF_STEP_DATA_SCHEMA,
+                description_placeholders={"name": self.host or ""},
+                errors={"base": "cannot_connect"},
+            )
 
         await self.async_set_unique_id(info["sn"])
 
         self._abort_if_unique_id_configured()
 
         return self.async_create_entry(
-            title=("MasterLink Gateway '%s' s/n %s" % (info["name"], info["sn"])),
+            title=f"MasterLink Gateway '{info['name']}' s/n {info['sn']}",
             data={
                 CONF_HOST: self.host,
                 CONF_PASSWORD: user_input[CONF_PASSWORD],
