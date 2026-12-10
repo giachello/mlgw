@@ -428,7 +428,8 @@ class BeoSpeaker(MediaPlayerEntity):
                                         ]
                                     elif _event.data["payload"]["info_type"] == 3:
                                         _country = _event.data["payload"]["info_value"]
-                                        self._media_artist += f" / {_country}"
+                                        artist = self._media_artist
+                                        self._media_artist = f"{artist} / {_country}" if artist else _country
                                     elif _event.data["payload"]["info_type"] == 4:
                                         self._media_title = _event.data["payload"][
                                             "info_value"
@@ -480,7 +481,7 @@ class BeoSpeaker(MediaPlayerEntity):
             )
 
     def __del__(self):
-        if self._gateway._connectedML:
+        if self._gateway._connectedML and self._stop_listening is not None:
             self._stop_listening()
 
     def _state_snapshot(self):
@@ -584,23 +585,26 @@ class BeoSpeaker(MediaPlayerEntity):
         return (None, None)
 
     @property
-    def name(self):
+    def name(self): # type: ignore[override]
+        """Return the name of the device."""
         return self._name
 
     @property
     def ml(self):
+        """Return the ML of the device."""
         return self._ml
 
     @property
     def mln(self):
+        """Return the MLN of the device."""
         return self._mln
 
     @property
-    def unique_id(self):
+    def unique_id(self): # type: ignore[override]
         return self._unique_id
 
     @property
-    def device_info(self):
+    def device_info(self): # type: ignore[override]
         return DeviceInfo(
             identifiers={(DOMAIN, self._mln)},
             name=self._name,
@@ -617,7 +621,7 @@ class BeoSpeaker(MediaPlayerEntity):
         """
         registry = dr.async_get(self.hass) if self.hass else None
         config_entry = self.platform.config_entry if self.platform else None
-        if config_entry is not None and hasattr(
+        if config_entry is not None and registry is not None and hasattr(
             registry, "async_get_device_by_identifier"
         ):
             gateway = registry.async_get_device_by_identifier(
@@ -632,7 +636,7 @@ class BeoSpeaker(MediaPlayerEntity):
         return self._name.capwords(sep="_")
 
     @property
-    def supported_features(self):
+    def supported_features(self) -> MediaPlayerEntityFeature:  # type: ignore[override]
         """Flag media player features that are supported."""
         support = SUPPORT_BEO
         if self.source is not None:
@@ -652,17 +656,17 @@ class BeoSpeaker(MediaPlayerEntity):
         return support
 
     @property
-    def source(self):
+    def source(self): # type: ignore[override]
         """Name of the current input source."""
         return self._source
 
     @property
-    def source_list(self):
+    def source_list(self): # type: ignore[override]
         """List of available input sources."""
         return self._source_names
 
     @property
-    def state(self):
+    def state(self): # type: ignore[override]
         """Return the state of the device."""
         if self._pwon:
             if self._playing:
@@ -673,46 +677,47 @@ class BeoSpeaker(MediaPlayerEntity):
             return STATE_OFF
 
     @property
-    def media_content_type(self):
+    def media_content_type(self): # type: ignore[override]
         """Content type of current playing media."""
         return self._media_content_type
 
     @property
-    def media_track(self):
+    def media_track(self): # type: ignore[override]
         """Track number of current playing media, music track only."""
         return self._media_track
 
     @property
-    def media_title(self):
+    def media_title(self): # type: ignore[override]
         """Title of current playing media."""
         return self._media_title
 
     @property
-    def media_artist(self):
+    def media_artist(self): # type: ignore[override]
         """Artist of current playing media, music track only."""
         return self._media_artist
 
     @property
-    def media_album_name(self):
+    def media_album_name(self): # type: ignore[override]
         """Album name of current playing media, music track only."""
         return self._media_album_name
 
     @property
-    def media_album_artist(self):
+    def media_album_artist(self): # type: ignore[override]
         """Album artist of current playing media, music track only."""
         return self._media_album_artist
 
     @property
-    def media_image_url(self):
+    def media_image_url(self): # type: ignore[override]
         """Image url of current playing media."""
         return self._media_image_url
 
     @property
-    def media_channel(self):
+    def media_channel(self): # type: ignore[override]
         """Channel currently playing."""
         return self._media_channel
 
     def set_ml(self, ml: str):
+        """Set the ML value."""
         self._ml = ml
 
     def set_state(self, _state):
