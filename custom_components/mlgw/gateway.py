@@ -1,11 +1,10 @@
 """The gateway to interact with a Bang & Olufsen MasterLink Gateway or BeoLink Gateway."""
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime
 import logging
-import socket
 import threading
-import time
 
 import telnetlib3
 
@@ -36,6 +35,7 @@ from .const import (
     mlgw_stereoindicatordict,
     mlgw_virtualactiondict,
 )
+from .connection import MlgwConnection, encode_telegram
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +45,6 @@ class MasterLinkGateway:
 
     _reader: telnetlib3.TelnetReader | None = None
     _writer: telnetlib3.TelnetWriter | None = None
-    _socket: socket.socket | None = None
 
     def __init__(
         self,
@@ -71,13 +70,12 @@ class MasterLinkGateway:
         self._tn = None
         # for the MLGW (Port 9000) connection
         self._port = port
-        self._socket = None
-        self.buffersize = 1024
-        self._connectedMLGW = False
+        self._connection = MlgwConnection(
+            host, port, self._handle_telegram, self._mlgw_connected
+        )
+        self._mlgw_task: asyncio.Task | None = None
+        # tells the ML CLI loop to quit
         self.stopped = threading.Event()
-        self.brokensocket = threading.Event()
-        self.stopped.clear()
-        self.brokensocket.clear()
 
         # to manage the sources and devices
         self._default_source = default_source
@@ -92,7 +90,7 @@ class MasterLinkGateway:
     @property
     def connectedMLGW(self):
         """True if the MLGW is connected."""
-        return self._connectedMLGW
+        return self._connection.connected
 
     @property
     def connectedML(self):
@@ -131,9 +129,16 @@ class MasterLinkGateway:
     async def terminate_async(self):
         """Terminate the gateway connections.
 
-        Sets a flag that the listen threads look at to determine when to quit.
+        Closes the MLGW API connection, and sets a flag that the ML CLI loop looks at to
+        determine when to quit.
         """
         self.stopped.set()
+        self._connection.stop()
+        if self._mlgw_task is not None:
+            self._mlgw_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._mlgw_task
+            self._mlgw_task = None
 
     # The following functions are used to read the events ML Gateway on the undocumented backdoor.
 
@@ -316,88 +321,53 @@ class MasterLinkGateway:
         """Notify hass when an incoming ML message is received."""
         self._hass.bus.async_fire(MLGW_EVENT_MLGW_TELEGRAM, telegram)
 
-    async def async_mlgw_connect(self):
-        """Async version of the mlgw connect function."""
-        loop = asyncio.get_event_loop()
-        # start mlgw_connect(self) in a separate thread, suspend
-        # the current coroutine, and resume when it's done
-        await loop.run_in_executor(None, self.mlgw_connect)
-
-    def mlgw_connect(self):
-        """Open tcp connection to the mlgw API."""
-        _LOGGER.debug("Trying to connect to MLGW API")
-        self._connectedMLGW = False
-
-        # open socket to masterlink gateway
-        try:
-            self._socket = socket.socket(
-                socket.AF_INET, socket.SOCK_STREAM
-            )
-            self.brokensocket.clear()
-            self._socket.connect((self._host, self._port))
-        except OSError as ex:
-            self._socket = None
-            _LOGGER.error("Error connecting to MLGW API %s: %s", self._host, ex)
-            raise
-
-        self._connectedMLGW = True
-        _LOGGER.debug(
-            "MLGW API connection successful to %s port: %s",
-            self._host,
-            str(self._port),
+    def start(self):
+        """Start connecting to the MLGW API. The connection is kept up until terminated."""
+        self._mlgw_task = self._hass.async_create_background_task(
+            self._connection.run(), "mlgw MLGW API connection"
         )
 
-    def mlgw_close(self):
-        """Close connection to mlgw."""
-        if self._connectedMLGW:
-            self._connectedMLGW = False
-            if self._socket is not None:
-                try:
-                    self._socket.shutdown(socket.SHUT_RDWR)
-                    self._socket.close()
-                    self._socket = None
-                except OSError:
-                    _LOGGER.error("Error closing connection to MLGW API")
-                    return
-                _LOGGER.debug("Closed connection to MLGW API")
+    def _mlgw_connected(self):
+        """Ping the gateway on a new connection, so that it asks for authentication."""
+        self.mlgw_ping()
 
     def mlgw_login(self):
         """Login to the gateway using username and password."""
         _LOGGER.debug("MLGW: Trying to login")
-        if self._connectedMLGW:
-            wrkstr = self._user + chr(0x00) + self._password
-            payload = bytearray()
-            for c in wrkstr:
-                payload.append(ord(c))
-            self.mlgw_send(0x30, payload)  # login Request
+        self.mlgw_send(
+            0x30, (self._user + chr(0x00) + self._password).encode()
+        )  # login Request
 
     def mlgw_ping(self):
         """Send a ping to the gateway (used for keepalive)."""
-        self.mlgw_send(0x36, "")
+        self.mlgw_send(0x36, b"")
 
     def mlgw_send(self, msg_type, payload):
-        """Send a message to the gateway."""
-        if self._connectedMLGW:
-            _telegram = bytearray()
-            _telegram.append(0x01)  # byte[0] SOH
-            _telegram.append(msg_type)  # byte[1] msg_type
-            _telegram.append(len(payload))  # byte[2] Length
-            _telegram.append(0x00)  # byte[3] Spare
-            for p in payload:
-                _telegram.append(p)
-            try:
-                if self._socket is not None:
-                    self._socket.sendall(_telegram)
-            except (OSError, BrokenPipeError):
-                self.brokensocket.set()
-                _LOGGER.warning("MLGW: socket broken pipe")
-                return
+        """Send a message to the gateway.
 
-            _LOGGER.debug(
-                "MLGW: >send %s: %s",
-                _getpayloadtypestr(msg_type),
-                _getpayloadstr(_telegram),
+        Can be called from the event loop and from any other thread.
+        """
+        if not self._connection.connected:
+            return
+        payload = bytes(payload)
+        try:
+            on_loop = asyncio.get_running_loop() is self._hass.loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            self._connection.send(msg_type, payload)
+        else:
+            self._hass.loop.call_soon_threadsafe(
+                self._connection.send, msg_type, payload
             )
+        _LOGGER.debug(
+            "MLGW: >send %s: %s",
+            _getpayloadtypestr(msg_type),
+            # the payload of a login request is the password
+            "..."
+            if msg_type == 0x30
+            else _getpayloadstr(encode_telegram(msg_type, payload)),
+        )
 
     ## Send Beo4 command to mlgw
     def mlgw_send_beo4_cmd(self, mln, dest, cmd, sec_source=0x00, link=0x00):
@@ -448,246 +418,145 @@ class MasterLinkGateway:
         self.mlgw_send_beo4_cmd(1, 0x0F, 0x0C)
 
     def mlgw_get_serial(self):
-        """Send the get serial command to the mlgw and store it in the self._serial property."""
-        if self._connectedMLGW:
-            # Request serial number
-            self.mlgw_send(MLGW_PL.get("REQUEST SERIAL NUMBER"), "")
-            (_, self._serial) = self.mlgw_receive()
-            _LOGGER.info("MLGW: Serial number is %s", self._serial)  # info
+        """Ask the mlgw for its serial number. The answer is stored in self._serial."""
+        self.mlgw_send(MLGW_PL.get("REQUEST SERIAL NUMBER"), b"")
 
-    def mlgw_thread(self):
-        """Manage the connection with the MLGW API."""
-        connect_retries = 0
-        max_connect_retries = 10
-        retry_delay = 60
-        while connect_retries < max_connect_retries and not self.stopped.is_set():
-            try:
-                # if not connected, then connect
-                if not self._connectedMLGW:
-                    self.mlgw_connect()
-                self.mlgw_ping()  # force a ping so that the MLGW will request authentication
-            except OSError:
-                # wait for 1 minute, max 10 times
-                time.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            try:
-                connect_retries = 0  # if connect was successful, reset the attempts
-                self._mlgw_listen()
-                self.mlgw_close()
-            except (ConnectionResetError, OSError):
-                self.mlgw_close()
-                # wait for 1 minute, max 10 times
-                time.sleep(retry_delay)
-                connect_retries = connect_retries + 1
-                continue
-            except KeyboardInterrupt:
-                break
+    def _handle_telegram(self, response: bytes):
+        """Act on one telegram from the gateway (called on the event loop)."""
+        # Decode response. Response[0] is SOH, or 0x01
+        msg_byte = response[1]
+        msg_type = _getpayloadtypestr(msg_byte)
+        msg_payload = _getpayloadstr(response)
 
-        # after 10 attempts, or if HA asked to stop it, stop the thread
-        self.mlgw_close()
-        _LOGGER.warning("Shutting down MLGW API thread")
+        _LOGGER.debug("MLGW: Msg type: %s: %s", msg_type, msg_payload)
 
-    def _mlgw_listen(self):
-        """Listen and manage the MLGW connection."""
-        _recvtimeout = 5  # timeout recv every 5 sec
-        _lastping = 0  # how many seconds ago was the last ping.
-        if self._socket is not None:
-            self._socket.settimeout(_recvtimeout)
+        if msg_byte == 0x02:  # Source status
+            sourceMLN = response[4]
+            beolink_source = _getselectedsourcestr(response[5]).upper()
+            sourceMediumPosition = _hexword(response[6], response[7])
+            sourcePosition = _hexword(response[8], response[9])
+            sourceActivity = _getdictstr(mlgw_sourceactivitydict, response[10])
+            pictureFormat = _getdictstr(ml_pictureformatdict, response[11])
+            decoded = {}
+            decoded["payload_type"] = "source_status"
+            decoded["source_mln"] = sourceMLN
+            decoded["source"] = beolink_source
+            decoded["source_medium_position"] = sourceMediumPosition
+            decoded["source_position"] = sourcePosition
+            decoded["source_activity"] = sourceActivity
+            decoded["picture_format"] = pictureFormat
+            self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
+            # remember the new source
+            if sourceActivity not in ("Standby", "Unknown"):
+                self._beolink_source = beolink_source
+            # change the source of the MLN
+            # reporting the change
+            # not sure this works in all situations
+            sourcePositionInt = response[8] * 256 + response[9]
+            if (
+                sourceActivity not in ("Standby", "Unknown")
+                and sourcePositionInt > 0
+                and self._devices is not None
+            ):
+                for x in self._devices:
+                    if x._mln == sourceMLN:
+                        x.set_source(response[5])
 
-        while not (self.stopped.is_set() or self.brokensocket.is_set()):
-            response = None
-            try:
-                if self._socket is not None:
-                    response = self._socket.recv(self.buffersize)
-            except KeyboardInterrupt:
-                _LOGGER.warning("MLGW: keyboard interrupt in listen thread")
-                raise
-            except socket.timeout:
-                _lastping = _lastping + _recvtimeout
-                # Ping the gateway to test the connection every 10 minutes
-                if _lastping >= 600:
-                    self.mlgw_ping()
-                    _lastping = 0
-                continue
-            except (ConnectionResetError, OSError):
-                _LOGGER.warning("MLGW: socket connection reset")
-                raise
-
-            if response is not None and response != b"":
-                # Decode response. Response[0] is SOH, or 0x01
-                msg_byte = response[1]
-                msg_type = _getpayloadtypestr(msg_byte)
-                msg_payload = _getpayloadstr(response)
-
-                _LOGGER.debug("MLGW: Msg type: %s: %s", msg_type, msg_payload)
-
-                if msg_byte == 0x02:  # Source status
-                    sourceMLN = response[4]
-                    beolink_source = _getselectedsourcestr(response[5]).upper()
-                    sourceMediumPosition = _hexword(response[6], response[7])
-                    sourcePosition = _hexword(response[8], response[9])
-                    sourceActivity = _getdictstr(mlgw_sourceactivitydict, response[10])
-                    pictureFormat = _getdictstr(ml_pictureformatdict, response[11])
-                    decoded = {}
-                    decoded["payload_type"] = "source_status"
-                    decoded["source_mln"] = sourceMLN
-                    decoded["source"] = beolink_source
-                    decoded["source_medium_position"] = sourceMediumPosition
-                    decoded["source_position"] = sourcePosition
-                    decoded["source_activity"] = sourceActivity
-                    decoded["picture_format"] = pictureFormat
-                    self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
-                    # remember the new source
-                    if sourceActivity not in ("Standby", "Unknown"):
-                        self._beolink_source = beolink_source
-                    # change the source of the MLN
-                    # reporting the change
-                    # not sure this works in all situations
-                    sourcePositionInt = response[8] * 256 + response[9]
-                    if (
-                        sourceActivity not in ("Standby", "Unknown")
-                        and sourcePositionInt > 0
-                        and self._devices is not None
-                    ):
-                        for x in self._devices:
-                            if x._mln == sourceMLN:
-                                x.set_source(response[5])
-
-                elif msg_byte == 0x03:  # Picture and Sound status
-                    decoded = {}
-                    decoded["payload_type"] = "pict_sound_status"
-                    sourceMLN = response[4]
-                    decoded["source_mln"] = sourceMLN
-                    decoded["sound_status"] = _getdictstr(
-                        mlgw_soundstatusdict, response[5]
-                    )
-                    decoded["speaker_mode"] = _getdictstr(
-                        mlgw_speakermodedict, response[6]
-                    )
-                    decoded["volume"] = int(response[7])
-                    decoded["screen1_mute"] = _getdictstr(
-                        mlgw_screenmutedict, response[8]
-                    )
-                    decoded["screen1_active"] = _getdictstr(
-                        mlgw_screenactivedict, response[9]
-                    )
-                    decoded["screen2_mute"] = _getdictstr(
-                        mlgw_screenmutedict, response[10]
-                    )
-                    decoded["screen2_active"] = _getdictstr(
-                        mlgw_screenactivedict, response[11]
-                    )
-                    decoded["cinema_mode"] = _getdictstr(
-                        mlgw_cinemamodedict, response[12]
-                    )
-                    decoded["stereo_mode"] = _getdictstr(
-                        mlgw_stereoindicatordict, response[13]
-                    )
-                    self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
-                    # if the device picture status is on, then turn on the state in the media_player
-                    if self._devices is not None and (
-                        response[9] == 0x01 or response[11] == 0x01
-                    ):
-                        for x in self._devices:
-                            if x._mln == sourceMLN:
-                                x.set_state(STATE_PLAYING)
-
-                elif msg_byte == 0x04:  # Light / Control command
-                    lcroomnumber = response[4]
-                    lcroom = _getroomstr(lcroomnumber)
-                    if self._mlgw_configurationdata:
-                        for zone in self._mlgw_configurationdata["zones"]:
-                            if zone["number"] == lcroomnumber:
-                                if "name" in zone:
-                                    lcroom = zone["name"]
-                                break
-                    lctype = _getdictstr(mlgw_lctypedict, response[5])
-                    lccommand = _getbeo4commandstr(response[6])
-                    decoded = {}
-                    decoded["payload_type"] = "light_control_event"
-                    decoded["room"] = lcroom
-                    decoded["type"] = lctype
-                    decoded["command"] = lccommand
-                    self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
-
-                elif msg_byte == 0x05:  # All Standby
-                    if self._devices is not None:
-                        # set all connected devices state to off
-                        for i in self._devices:
-                            i.set_state(STATE_OFF)
-                    decoded = {}
-                    decoded["payload_type"] = "all_standby"
-                    self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
-
-                elif msg_byte == 0x20:  # Virtual Button event
-                    virtual_btn = response[4]
-                    if len(response) < 5:
-                        virtual_action = _getvirtualactionstr(0x01)
-                    else:
-                        virtual_action = _getvirtualactionstr(response[5])
-                    _LOGGER.debug(
-                        "MLGW: Virtual button: %s %s", virtual_btn, virtual_action
-                    )
-                    decoded = {}
-                    decoded["payload_type"] = "virtual_button"
-                    decoded["button"] = virtual_btn
-                    decoded["action"] = virtual_action
-                    self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
-
-                elif msg_byte == 0x31:  # Login Status
-                    if msg_payload == "FAIL":
-                        _LOGGER.debug(
-                            "MLGW: MLGW protocol Password required to %s", self._host
-                        )
-                        self.mlgw_login()
-                    elif msg_payload == "OK":
-                        _LOGGER.debug(
-                            "MLGW: MLGW protocol Login successful to %s", self._host
-                        )
-                        self.mlgw_get_serial()
-
-                # elif msg_byte == 0x37:  # Pong (Ping response)
-                #     _LOGGER.debug("mlgw: pong")
-
-                elif msg_byte == 0x38:  # Configuration changed notification
-                    _LOGGER.info("MLGW: configuration changed, reloading component")
-                    service_data = {"entry_id": self._config_entry_id}
-                    self._hass.services.call(
-                        "homeassistant", "reload_config_entry", service_data, False
-                    )
-
-    def mlgw_receive(self):
-        """Receive message from MLGW.
-
-        Returns a tuple: (payload type, payload).
-        """
-        if self._connectedMLGW:
-            _mlgwdata = None
-            try:
-                if self._socket is not None:
-                    _mlgwdata = self._socket.recv(self.buffersize)
-            except socket.timeout:
-                pass
-            except KeyboardInterrupt:
-                _LOGGER.error("MLGW: KeyboardInterrupt, terminating")
-                self.mlgw_close()
-            
-            if _mlgwdata is None:
-                return None, None
-            
-            _payloadstr = _getpayloadstr(_mlgwdata)
-            if _mlgwdata[0] != 0x01:
-                _LOGGER.error("MLGW: Received telegram with SOH byte <> 0x01")
-            if _mlgwdata[3] != 0x00:
-                _LOGGER.error("MLGW: Received telegram with spare byte <> 0x00")
-            _LOGGER.debug(
-                "MLGW: <recv: %s: %s",
-                _getpayloadtypestr(_mlgwdata[1]),
-                str(_payloadstr),
+        elif msg_byte == 0x03:  # Picture and Sound status
+            decoded = {}
+            decoded["payload_type"] = "pict_sound_status"
+            sourceMLN = response[4]
+            decoded["source_mln"] = sourceMLN
+            decoded["sound_status"] = _getdictstr(
+                mlgw_soundstatusdict, response[5]
             )
-            return (_mlgwdata[1], str(_payloadstr))
-        return None, None
+            decoded["speaker_mode"] = _getdictstr(
+                mlgw_speakermodedict, response[6]
+            )
+            decoded["volume"] = int(response[7])
+            decoded["screen1_mute"] = _getdictstr(
+                mlgw_screenmutedict, response[8]
+            )
+            decoded["screen1_active"] = _getdictstr(
+                mlgw_screenactivedict, response[9]
+            )
+            decoded["screen2_mute"] = _getdictstr(
+                mlgw_screenmutedict, response[10]
+            )
+            decoded["screen2_active"] = _getdictstr(
+                mlgw_screenactivedict, response[11]
+            )
+            decoded["cinema_mode"] = _getdictstr(
+                mlgw_cinemamodedict, response[12]
+            )
+            decoded["stereo_mode"] = _getdictstr(
+                mlgw_stereoindicatordict, response[13]
+            )
+            self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
+            # if the device picture status is on, then turn on the state in the media_player
+            if self._devices is not None and (
+                response[9] == 0x01 or response[11] == 0x01
+            ):
+                for x in self._devices:
+                    if x._mln == sourceMLN:
+                        x.set_state(STATE_PLAYING)
+
+        elif msg_byte == 0x04:  # Light / Control command
+            lcroomnumber = response[4]
+            lcroom = _getroomstr(lcroomnumber)
+            if self._mlgw_configurationdata:
+                for zone in self._mlgw_configurationdata["zones"]:
+                    if zone["number"] == lcroomnumber:
+                        if "name" in zone:
+                            lcroom = zone["name"]
+                        break
+            lctype = _getdictstr(mlgw_lctypedict, response[5])
+            lccommand = _getbeo4commandstr(response[6])
+            decoded = {}
+            decoded["payload_type"] = "light_control_event"
+            decoded["room"] = lcroom
+            decoded["type"] = lctype
+            decoded["command"] = lccommand
+            self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
+
+        elif msg_byte == 0x05:  # All Standby
+            if self._devices is not None:
+                # set all connected devices state to off
+                for i in self._devices:
+                    i.set_state(STATE_OFF)
+            decoded = {}
+            decoded["payload_type"] = "all_standby"
+            self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
+
+        elif msg_byte == 0x20:  # Virtual Button event
+            virtual_btn = response[4]
+            if len(response) < 6:  # no action byte before MLGW software 2.2
+                virtual_action = _getvirtualactionstr(0x01)
+            else:
+                virtual_action = _getvirtualactionstr(response[5])
+            _LOGGER.debug("MLGW: Virtual button: %s %s", virtual_btn, virtual_action)
+            decoded = {}
+            decoded["payload_type"] = "virtual_button"
+            decoded["button"] = virtual_btn
+            decoded["action"] = virtual_action
+            self._hass.add_job(self._notify_incoming_MLGW_telegram, decoded)
+
+        elif msg_byte == 0x31:  # Login Status
+            if msg_payload == "FAIL":
+                _LOGGER.debug("MLGW: MLGW protocol Password required to %s", self._host)
+                self.mlgw_login()
+            elif msg_payload == "OK":
+                _LOGGER.debug("MLGW: MLGW protocol Login successful to %s", self._host)
+                self.mlgw_get_serial()
+
+        elif msg_byte == 0x3A:  # Serial Number
+            self._serial = msg_payload
+            _LOGGER.info("MLGW: Serial number is %s", self._serial)
+
+        elif msg_byte == 0x38:  # Configuration changed notification
+            if self._config_entry_id is not None:
+                _LOGGER.info("MLGW: configuration changed, reloading component")
+                self._hass.config_entries.async_schedule_reload(self._config_entry_id)
 
 
 # ########################################################################################
@@ -727,15 +596,17 @@ async def create_mlgw_gateway(
         config_entry_id,
     )
 
-    # Start the threads to connect the two endpoints
-    threading.Thread(target=gateway.mlgw_thread).start()
+    # Start connecting the two endpoints
+    gateway.start()
 
     if use_mllog is True:
         #        threading.Thread(target=gateway.ml_thread).start()
         hass.loop.create_task(gateway.ml_thread())
 
+    @callback
     def _stop_listener(_event):
         gateway.stopped.set()
+        gateway._connection.stop()
 
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop_listener)
 
@@ -751,6 +622,7 @@ async def create_mlgw_gateway(
         await asyncio.wait_for(wait_to_connect(), timeout=20)
     except TimeoutError:
         _LOGGER.warning("MLGW: timeout connecting with the MLGW!")
+        await gateway.terminate_async()
         return None
 
     return gateway
