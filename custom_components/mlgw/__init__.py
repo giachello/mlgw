@@ -229,6 +229,8 @@ def get_mlgw_configuration_data(host: str, username: str, password: str):
             timeout=TIMEOUT,
             auth=HTTPBasicAuth(username, password),
         )
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        response.raise_for_status()
     if response.status_code != 200:
         return None
 
@@ -330,7 +332,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         entry.entry_id,
     )
     if not gateway:
-        return False
+        raise ConfigEntryNotReady(f"Timed out connecting to MasterLink Gateway at {host}")
 
     hass.data[DOMAIN][entry.entry_id] = {}
     hass.data[DOMAIN][entry.entry_id][MLGW_GATEWAY] = gateway

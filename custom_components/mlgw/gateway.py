@@ -18,6 +18,7 @@ from .const import (
     MLGW_PL,
     RETRY_DELAY_MAX,
     RETRY_DELAY_MIN,
+    TIMEOUT,
     beo4_commanddict,
     ml_command_type_dict,
     ml_command_type_request_key_subtype_dict,
@@ -193,13 +194,15 @@ class MasterLinkGateway:
 
     def ml_close(self):
         """Close the connection to the MasterLink stream."""
-        if self._connectedML:
-            self._connectedML = False
+        self._connectedML = False
+        if self._writer is not None:
             try:
-                if self._writer is not None: self._writer.close()
-                if self._reader is not None: self._reader.close()
+                self._writer.close()
             except OSError:
                 _LOGGER.error("Error closing ML CLI")
+            finally:
+                self._writer = None
+                self._reader = None
             _LOGGER.debug("Closed connection to ML CLI")
 
     # This is the thread function to manage the ML CLI connection
@@ -340,10 +343,11 @@ class MasterLinkGateway:
             self._socket = socket.socket(
                 socket.AF_INET, socket.SOCK_STREAM
             )
+            self._socket.settimeout(TIMEOUT)
             self.brokensocket.clear()
             self._socket.connect((self._host, self._port))
         except OSError as ex:
-            self._socket = None
+            self.mlgw_close()
             _LOGGER.error("Error connecting to MLGW API %s: %s", self._host, ex)
             raise
 
@@ -737,17 +741,14 @@ async def create_mlgw_gateway(
         config_entry_id,
     )
 
-    # Start the threads to connect the two endpoints
-    threading.Thread(target=gateway.mlgw_thread).start()
-
-    if use_mllog is True:
-        #        threading.Thread(target=gateway.ml_thread).start()
-        hass.loop.create_task(gateway.ml_thread())
+    api_thread = threading.Thread(target=gateway.mlgw_thread)
+    api_thread.start()
+    ml_task = hass.loop.create_task(gateway.ml_thread()) if use_mllog else None
 
     def _stop_listener(_event):
         gateway.stopped.set()
 
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop_listener)
+    unsubscribe_stop = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop_listener)
 
     async def wait_to_connect():
         # Wait until gateway is connected on both MLGW and ML (if we are using it)
@@ -756,11 +757,18 @@ async def create_mlgw_gateway(
         ):
             await asyncio.sleep(1)
 
-    # wait to connect at most 20 seconds
     try:
         await asyncio.wait_for(wait_to_connect(), timeout=20)
-    except TimeoutError:
-        _LOGGER.warning("MLGW: timeout connecting with the MLGW!")
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        unsubscribe_stop()
+        await gateway.terminate_async()
+        if ml_task is not None:
+            ml_task.cancel()
+            await asyncio.gather(ml_task, return_exceptions=True)
+            gateway.ml_close()
+        await hass.async_add_executor_job(api_thread.join)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return None
 
     return gateway
