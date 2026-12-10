@@ -2,7 +2,7 @@
 
 This component integrates Bang & Olufsen [Masterlink Gateway](http://mlgw.bang-olufsen.dk/source/documents/mlgw_2.24b/ML%20Gateway_Installation%20Guide%202v2.pdf) (2009) and [BeoLink Gateway](https://corporate.bang-olufsen.com/en/partners/for-professionals/smart-home) (2014) with Home Assistant. These devices support Masterlink, the [first generation B&O API](https://www.bang-olufsen.com/en/gb/story/beolink-history) to control their equipment, used from 1995 through 2015, and include BeoLab speakers, BeoSound audio equipment, and BeoVision TVs.
 
-It will turn all your Bang & Olufsen audio and video devices into "media_player" entities in Home Assistant. By using an undocumented back door of the B&O gateways, you can control any Home Assistant devices with your B&O remote, and integrate the B&O equipment in automations. You can buy a used ML Gateway on eBay for $200-400. While newer 'Network Link' devices are supported by the gateway, the [BeoPlay Home Assistant plugin](https://github.com/giachello/beoplay) supports more advanced NL features. You can use both plugins at the same time. In that case, use MLGW for automations, and BeoPlay to control the device. [This is an example of a B&O / Home Assistant integrated setup](./setup_example.png)
+It will turn all your Bang & Olufsen audio and video devices into "media_player" and "remote" entities in Home Assistant. By using an undocumented back door of the B&O gateways, you can control any Home Assistant devices with your B&O remote, and integrate the B&O equipment in automations. You can buy a used ML Gateway on eBay for $200-400. While newer 'Network Link' devices are supported by the gateway, the [BeoPlay Home Assistant plugin](https://github.com/giachello/beoplay) supports more advanced NL features. You can use both plugins at the same time. In that case, use MLGW for automations, and BeoPlay to control the device. [This is an example of a B&O / Home Assistant integrated setup](./setup_example.png)
 
 ![Mini Media Player](./mini_media_player.png)
 
@@ -19,11 +19,11 @@ MLGW should show up through auto discovery in your Configuration->Integrations p
 
 The configuration flow will ask for the IP address of the MLGW, username and password and whether to use the "Direct MasterLink" backdoor (see below). This backdoor significantly increases the power of the plugin. For example, to start and control your Spotify or other streaming integrations directly from your Beo4 or BeoOne remote control.
 
-The integration works also without this feature, but it's much better with it. To enable it, you must use the admin account to login. Explicitly select or unselect the feature before continuing.
+The integration works also without this feature, but it's much better with it. To enable it, you must use the admin account to login. Explicitly select the feature before continuing.
 
 ### Setting up devices
 
-The plugin will automatically pick up the configuration from the the MLGW. The devices and their sources must be configured in the MLGW/BLGW setup page (Programming->Devices->Beolink and Programming->Sources) as seen in the pictures below. 
+The plugin will automatically pick up the configuration from the the MLGW. The devices and their sources must be configured in the MLGW/BLGW setup page (Programming->Devices->Beolink and Programming->Sources) as seen below. 
 
 ![Configuration MLGW](./mlgw_configuration.png)
 
@@ -34,11 +34,11 @@ Set up Favorites in the MLGW configuration settings, to configure radio stations
 
 ![Media Player](./media_player.png)
 
-You will need to reference icon urls on the Internet, or if you prefer more privacy, store the icons somewhere on your local network, for example on Home Assistant's www/icons folder, similar to the example in the picture below. Replace the URL with your specific situation.
+You can reference icon urls on the Internet, or if you like privacy, store them somewhere on your local network, for example on Home Assistant's www/icons folder, similar to the example below. 
 
 ![Configuration MLGW](./mlgw_favorites_config.png)
 
-There is also [a way to configure](./manual_config.md) through configuration.yaml for testing and hacking, but it is deprecated.
+You can also [configure using configuration.yaml](./manual_config.md) for testing and hacking, but it is deprecated.
 
 
 ## Using the integration
@@ -49,7 +49,7 @@ Beolink speakers (e.g., a [Beolab 3500](https://www.beoworld.org/prod_details.as
 
 ![Mini Media Player](./mini_media_player.png)
 
-Remember that only one source is shared on all the Masterlink speakers (it's a single zone system) so you can't play different sources on different speakers at the same time.
+One source is shared on all the Masterlink speakers (it's a single zone system) so you can't play different sources on different speakers at the same time. Multiple zones would need an audio master and a separate MLGW for each zone.
 
 The implemented `media_player` commands include:
 
@@ -61,9 +61,9 @@ The more powerful use of this integration is to listen to events on the B&O syst
 
 ### Lights and Virtual Buttons
 
-The `mlgw` component forwards  Virtual Buttons, Light / Control commands from the remove control, "All Standby" and other commands to Home Assistant. Automations on HA can use them to power automations. You can see what events fire with the Home Assistant "Events" UI. (Developer tools->Events->Listen to Events and type: `mlgw.MLGW_telegram` in the field on the bottom of the page).
+The `mlgw` component forwards Virtual Buttons, Light/Control commands, "All Standby" and other commands to Home Assistant. Automations on HA can use them to power automations. You can see what events fire with the Home Assistant "Events" UI. (Settings->Tools->Events->Listen to Events and type: `mlgw.MLGW_telegram` in the field on the bottom of the page).
 
-Light / Control and "All Standby" commands are also available as predefined [Triggers](https://www.home-assistant.io/docs/automation/trigger/). 
+Light/Control and "All Standby" commands are also available as predefined [Triggers](https://www.home-assistant.io/docs/automation/trigger/). 
 
 For example, if the user selects `LIGHT 1` on their Beo4 or BeoRemoteOne remote control, an Event in Home assistant will allow you to control your lights or a scene. Note that Light and Control events are only supported by the [devices listed here](http://mlgw.bang-olufsen.dk/source/documents/MLGW%20product%20compatibility.doc).
 
