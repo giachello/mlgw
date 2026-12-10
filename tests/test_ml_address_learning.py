@@ -101,13 +101,24 @@ class MlAddressLearningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_device_that_does_not_answer(self):
         learned = await self.learn(lambda mln: [] if mln == 3 else [0.005])
-        self.assertEqual(learned, {**ADDRESSES, 3: None})
+        self.assertEqual(learned, {**ADDRESSES, **dict.fromkeys((3, 4, 5, 6))})
 
-    async def test_answer_after_the_timeout(self):
+    async def test_slow_answer_within_timeout(self):
         learned = await self.learn(
-            lambda mln: [1.5 * TIMEOUT] if mln == 3 else [0.005]
+            lambda mln: [0.75 * TIMEOUT] if mln == 3 else [0.005]
         )
-        self.assertEqual(learned, {**ADDRESSES, 3: None})
+        self.assertEqual(learned, ADDRESSES)
+
+    async def test_late_answer_cannot_be_assigned_to_the_next_device(self):
+        def delays(mln):
+            if mln == 3:
+                return [1.5 * TIMEOUT]
+            if mln == 4:
+                return [0.75 * TIMEOUT]
+            return [0.005]
+
+        learned = await self.learn(delays)
+        self.assertEqual(learned, {**ADDRESSES, **dict.fromkeys((3, 4, 5, 6))})
 
 
 if __name__ == "__main__":

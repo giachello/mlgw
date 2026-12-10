@@ -196,9 +196,11 @@ async def async_create_devices(
                             )
                         except asyncio.TimeoutError:
                             _LOGGER.warning(
-                                "No ML id returned for MLN %s (%s)",
+                                "No ML id returned for MLN %s (%s) within %s seconds. "
+                                "Stopping ML address discovery",
                                 beospeaker.mln,
                                 beospeaker.name,
+                                ML_ID_DEVICE_TIMEOUT,
                             )
                             break
                         if answer in learned:
@@ -212,7 +214,9 @@ async def async_create_devices(
                             continue
                         ml = answer
                     if ml is None:
-                        continue
+                        # A late reply has no MLN and could be assigned to the
+                        # wrong device if we send another probe.
+                        break
                     learned.add(ml)
                     _LOGGER.info(
                         "ML LOG returned ML id %s for MLN %s", ml, beospeaker.mln

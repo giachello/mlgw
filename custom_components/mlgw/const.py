@@ -24,7 +24,8 @@ MLGW_CONFIG_JSON_PATH = "mlgwpservices.json"
 TIMEOUT = 5.0
 RETRY_DELAY_MIN = 2         # seconds before the first reconnect attempt to the gateway
 RETRY_DELAY_MAX = 60        # the delay doubles per failed attempt up to this
-ML_ID_DEVICE_TIMEOUT = 2    # seconds we wait for the ML ID of one device (a real MLGW answers in ~40 ms)
+# ML LOG telegrams can be delayed by Home Assistant startup load.
+ML_ID_DEVICE_TIMEOUT = 30  # seconds to wait for one device's ML ID
 
 # ########################################################################################
 # ##### Events
