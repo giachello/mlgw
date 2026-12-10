@@ -22,9 +22,9 @@ MLGW_GATEWAY_CONFIGURATION_DATA = "MLGW_GATEWAY_CONFIG_DATA"
 BASE_URL = "http://{0}/{1}"
 MLGW_CONFIG_JSON_PATH = "mlgwpservices.json"
 TIMEOUT = 5.0
-ML_ID_TIMEOUT = 5           # the number of seconds we wait to get back all the ML IDs. 
 RETRY_DELAY_MIN = 2         # seconds before the first reconnect attempt to the gateway
 RETRY_DELAY_MAX = 60        # the delay doubles per failed attempt up to this
+ML_ID_DEVICE_TIMEOUT = 2    # seconds we wait for the ML ID of one device (a real MLGW answers in ~40 ms)
 
 # ########################################################################################
 # ##### Events

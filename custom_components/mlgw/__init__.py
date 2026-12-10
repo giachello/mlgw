@@ -269,6 +269,38 @@ def register_services(hass: HomeAssistant, gateway: MasterLinkGateway):
     )
 
 
+def _async_remove_stale_products(
+    hass: HomeAssistant, entry: ConfigEntry, configuration: dict
+) -> None:
+    """Remove registered products missing from the gateway's configuration."""
+    product_nodes = {
+        str(product["MLN"])
+        for zone in configuration["zones"]
+        for product in zone["products"]
+    }
+
+    device_registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+        if (DOMAIN, entry.unique_id) in device.identifiers:
+            continue
+        nodes = {
+            str(identifier)
+            for domain, identifier in device.identifiers
+            if domain == DOMAIN and str(identifier).isdecimal()
+        }
+        if not nodes or nodes & product_nodes:
+            continue
+
+        # Home Assistant removes the associated entities through the registry.
+        # Older releases allowed multiple config entries to share a device.
+        if hasattr(device, "config_entry_id") or device.config_entries == {entry.entry_id}:
+            device_registry.async_remove_device(device.id)
+        else:
+            device_registry.async_update_device(
+                device.id, remove_config_entry_id=entry.entry_id
+            )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up MasterLink Gateway from a config entry."""
 
@@ -321,6 +353,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    _async_remove_stale_products(hass, entry, mlgw_configurationdata)
     register_services(hass, gateway)
 
     return True

@@ -20,6 +20,7 @@ from .const import (
     RETRY_DELAY_MIN,
     beo4_commanddict,
     ml_command_type_dict,
+    ml_command_type_request_key_subtype_dict,
     ml_destselectordict,
     ml_pictureformatdict,
     ml_selectedsourcedict,
@@ -922,16 +923,9 @@ def decode_ml_to_dict(telegram) -> dict:
         )
     # request_key
     if telegram[7] == 0x5C:
-        if telegram[9] == 0x01:
-            decoded["payload"]["subtype"] = "Request Key"
-        elif telegram[9] == 0x02:
-            decoded["payload"]["subtype"] = "Transfter Key"
-        elif telegram[9] == 0x04:
-            decoded["payload"]["subtype"] = "Key Received"
-        elif telegram[9] == 0x05:
-            decoded["payload"]["subtype"] = "Timeout"
-        else:
-            decoded["payload"]["subtype"] = "Undefined"
+        decoded["payload"]["subtype"] = ml_command_type_request_key_subtype_dict.get(
+            telegram[9], "Undefined"
+        )
     # request distributed audio source
     if telegram[7] == 0x08:
         if telegram[9] == 0x01:
